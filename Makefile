@@ -77,10 +77,12 @@ vet: ## Run go vet against code.
 	go vet ./...
 
 ENVTEST_ASSETS_DIR=$(shell pwd)/testbin
+ENVTEST_K8S_VERSION ?= 1.28.0
 test: manifests generate fmt vet ## Run tests.
-	mkdir -p ${ENVTEST_ASSETS_DIR}
-	test -f ${ENVTEST_ASSETS_DIR}/setup-envtest.sh || curl -sSLo ${ENVTEST_ASSETS_DIR}/setup-envtest.sh https://raw.githubusercontent.com/kubernetes-sigs/controller-runtime/v0.7.2/hack/setup-envtest.sh
-	source ${ENVTEST_ASSETS_DIR}/setup-envtest.sh; fetch_envtest_tools $(ENVTEST_ASSETS_DIR); setup_envtest_env $(ENVTEST_ASSETS_DIR); go test ./... -coverprofile cover.out
+	mkdir -p ${ENVTEST_ASSETS_DIR}/k8s
+	curl -fsSL -o ${ENVTEST_ASSETS_DIR}/envtest.tar.gz https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v$(ENVTEST_K8S_VERSION)/envtest-v$(ENVTEST_K8S_VERSION)-$(shell go env GOOS)-$(shell go env GOARCH).tar.gz
+	tar -C ${ENVTEST_ASSETS_DIR}/k8s --strip-components=2 -xzf ${ENVTEST_ASSETS_DIR}/envtest.tar.gz
+	KUBEBUILDER_ASSETS=${ENVTEST_ASSETS_DIR}/k8s go test ./... -coverprofile cover.out
 
 ##@ Build
 
