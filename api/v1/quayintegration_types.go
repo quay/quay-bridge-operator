@@ -181,6 +181,22 @@ func (qi *QuayIntegration) GetRegistryHostname() (string, error) {
 	return quayURL.Host, nil
 }
 
+// QuayImageForImageStreamTag returns the Quay image reference for the given
+// ImageStream tag in namespace: <registry host>/<lower(clusterID)>_<namespace>/<stream>:<tag>.
+// The admission webhook rewrites a Build's output to this reference, and the
+// Build reconciler recomputes it to verify a completed Build's provenance
+// before importing it. Both must call this one method so they cannot drift.
+func (qi *QuayIntegration) QuayImageForImageStreamTag(namespace, stream, tag string) (string, error) {
+	host, err := qi.GetRegistryHostname()
+	if err != nil {
+		return "", fmt.Errorf("parsing quayHostname %q: %w", qi.Spec.QuayHostname, err)
+	}
+	if host == "" {
+		return "", fmt.Errorf("quayHostname %q has no host", qi.Spec.QuayHostname)
+	}
+	return fmt.Sprintf("%s/%s/%s:%s", host, qi.GenerateQuayOrganizationNameFromNamespace(namespace), stream, tag), nil
+}
+
 func (qi *QuayIntegration) SetStatus(status *QuayIntegrationStatus) (*QuayIntegration, error) {
 	qi.Status.LastUpdate = time.Now().UTC().String()
 
