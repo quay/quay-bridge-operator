@@ -18,5 +18,6 @@ const (
 	BuildOperatorManagedAnnotation                   = AnnotationBase + "/quay-registry-operator-managed"
 	BuildDestinationImageStreamAnnotation            = AnnotationBase + "/destination-imagestream"
 	BuildDestinationImageStreamTagImportedAnnotation = AnnotationBase + "/destination-imagestreamtag-imported"
+	BuildDestinationImageStreamTagRefusedAnnotation  = AnnotationBase + "/destination-imagestreamtag-refused"
 	RequeuePeriod                                    = time.Second * 5
 )

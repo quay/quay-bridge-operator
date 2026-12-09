@@ -79,7 +79,7 @@ func (q *QuayIntegrationMutator) Handle(ctx context.Context, req admission.Reque
 				}
 			}
 		} else {
-			admissionResponse = getAdmissionResponseForBuild(build, &quayIntegration)
+			admissionResponse = GetAdmissionResponseForBuild(build, &quayIntegration)
 		}
 
 	}
@@ -132,11 +132,14 @@ func (q *QuayIntegrationMutator) getQuayIntegration(ctx context.Context, ar *adm
 	return quayIntegration, true, nil
 }
 
-func getAdmissionResponseForBuild(build *buildv1.Build, quayIntegration *quayv1.QuayIntegration) *admissionv1.AdmissionResponse {
+// GetAdmissionResponseForBuild computes the admission response for a Build:
+// the JSON patch that rewrites its ImageStreamTag output to the Quay image
+// and marks it as managed, or an unmodified allow response if the Build is
+// not eligible. Exported so a test can apply its real patch and feed the
+// result to the Build reconciler's provenance check, keeping both in sync.
+func GetAdmissionResponseForBuild(build *buildv1.Build, quayIntegration *quayv1.QuayIntegration) *admissionv1.AdmissionResponse {
 
 	var patch []jsonpatch.JsonPatchOperation
-
-	quayRegistryHostname, err := quayIntegration.GetRegistryHostname()
 
 	if (build.Spec.Strategy.DockerStrategy == nil && build.Spec.Strategy.SourceStrategy == nil) || build.Spec.CommonSpec.Output.To.Kind != "ImageStreamTag" {
 		return &admissionv1.AdmissionResponse{
@@ -144,16 +147,35 @@ func getAdmissionResponseForBuild(build *buildv1.Build, quayIntegration *quayv1.
 		}
 	}
 
-	var imageStreamDestinationNamespace = build.Namespace
-
-	if build.Spec.CommonSpec.Output.To.Namespace != "" {
-		imageStreamDestinationNamespace = build.Spec.CommonSpec.Output.To.Namespace
+	// A Build may only output to an ImageStreamTag in its own namespace.
+	// The reconciler enforces this too (it must: annotations are
+	// untrusted), but denying it here gives the user one clear reason at
+	// admission time, instead of a push that either fails on another
+	// namespace's Quay permissions or succeeds and is then silently never
+	// imported.
+	if outputNamespace := build.Spec.CommonSpec.Output.To.Namespace; outputNamespace != "" && outputNamespace != build.Namespace {
+		return &admissionv1.AdmissionResponse{
+			Allowed: false,
+			Result: &metav1.Status{
+				Message: fmt.Sprintf("output to ImageStreamTag %s/%s is not supported: a Build may only push to an ImageStream in its own namespace (%s)", outputNamespace, build.Spec.Output.To.Name, build.Namespace),
+			},
+		}
 	}
+
+	imageStreamDestinationNamespace := build.Namespace
 
 	// Get ImageStream Name and Tag
 	imageStremParts := strings.Split(build.Spec.Output.To.Name, ":")
 
-	dockerImage := fmt.Sprintf("%s/%s/%s:%s", quayRegistryHostname, quayIntegration.GenerateQuayOrganizationNameFromNamespace(imageStreamDestinationNamespace), imageStremParts[0], imageStremParts[1])
+	dockerImage, err := quayIntegration.QuayImageForImageStreamTag(imageStreamDestinationNamespace, imageStremParts[0], imageStremParts[1])
+	if err != nil {
+		return &admissionv1.AdmissionResponse{
+			Allowed: false,
+			Result: &metav1.Status{
+				Message: err.Error(),
+			},
+		}
+	}
 
 	// Update the Kind
 	patch = append(patch, jsonpatch.JsonPatchOperation{
