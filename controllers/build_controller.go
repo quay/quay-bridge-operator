@@ -18,7 +18,6 @@ package controllers
 
 import (
 	"context"
-	"strings"
 
 	"github.com/go-logr/logr"
 	buildv1 "github.com/openshift/api/build/v1"
@@ -36,11 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"sigs.k8s.io/controller-runtime/pkg/builder"
-	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"sigs.k8s.io/controller-runtime/pkg/source"
 )
 
 // BuildIntegrationReconciler reconciles a QuayIntegration object
@@ -67,44 +62,9 @@ func (r *BuildIntegrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return reconcile.Result{}, err
 	}
 
-	// Get ImageStream Tag
-	buildImageStreamTagAnnotation, found := instance.GetAnnotations()[constants.BuildDestinationImageStreamAnnotation]
-
-	if !found {
-		// If annotation not found, ImageStreamTag import has been completed
+	if !needsImport(instance) {
 		return reconcile.Result{}, nil
 	}
-
-	buildImageStreamComponents := strings.Split(buildImageStreamTagAnnotation, "/")
-
-	// Validate Annotation
-	if len(buildImageStreamComponents) != 2 {
-		return r.CoreComponents.ManageError(&core.QuayIntegrationCoreError{
-			Object:       instance,
-			Message:      "Unexpected number of ImageStream Annotation Components",
-			KeyAndValues: []interface{}{"Namespace", instance.Namespace, "Build", instance.Name, "Annotation", buildImageStreamTagAnnotation, "Expected Size", "2", "Actual Size", len(buildImageStreamComponents)},
-			Reason:       "ProcessingError",
-		})
-	}
-
-	buildImageStreamNamespace := buildImageStreamComponents[0]
-
-	imageNameTagComponents := strings.Split(buildImageStreamComponents[1], ":")
-
-	if len(imageNameTagComponents) != 2 {
-		return r.CoreComponents.ManageError(&core.QuayIntegrationCoreError{
-			Object:       instance,
-			Message:      "Unexpected number of ImageStream Name Components",
-			KeyAndValues: []interface{}{"Namespace", instance.Namespace, "Build", instance.Name, "Annotation", buildImageStreamTagAnnotation, "Actual Size", len(imageNameTagComponents)},
-			Reason:       "ProcessingError",
-		})
-
-	}
-
-	buildImageName := imageNameTagComponents[0]
-	buildImageTag := imageNameTagComponents[1]
-
-	logging.Log.Info("Importing ImageStream after Build", "ImageStream Namespace", buildImageStreamNamespace, "ImageStream Name", buildImageName, "ImageStream Tag", buildImageTag)
 
 	quayIntegration, result, err := r.CoreComponents.GetQuayIntegration(instance)
 
@@ -112,15 +72,33 @@ func (r *BuildIntegrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return result, err
 	}
 
+	target, err := validateImport(instance, &quayIntegration)
+	if err != nil {
+		// A refusal is final. Do not use ManageError here: it always sets
+		// RequeueAfter, which would retry the refused Build forever.
+		logging.Log.Info("Refusing ImageStream import for Build", "Namespace", instance.Namespace, "Build", instance.Name, "Reason", err.Error())
+		r.CoreComponents.ReconcilerBase.GetRecorder().Event(instance, corev1.EventTypeWarning, reasonInvalidImportProvenance, err.Error())
+		// Mark the refusal the same way a successful import is marked, so a
+		// later Update or the periodic resync does not re-check and re-log
+		// it. If the marker can't be written, the refusal still stands; it
+		// is just logged and re-emitted again later.
+		instance.GetAnnotations()[constants.BuildDestinationImageStreamTagRefusedAnnotation] = "true"
+		if updateErr := r.CoreComponents.ReconcilerBase.GetClient().Update(ctx, instance); updateErr != nil {
+			logging.Log.Info("Unable to mark Build as refused", "Namespace", instance.Namespace, "Build", instance.Name, "Error", updateErr.Error())
+		}
+		return reconcile.Result{}, nil
+	}
+
+	logging.Log.Info("Importing ImageStream after Build", "ImageStream Namespace", target.Namespace, "ImageStream Name", target.Stream, "ImageStream Tag", target.Tag)
+
 	// First, Get the ImageStream
 	existingImageStream := &imagev1.ImageStream{}
-	err = r.CoreComponents.ReconcilerBase.GetClient().Get(ctx, types.NamespacedName{Namespace: buildImageStreamNamespace, Name: buildImageName}, existingImageStream)
-
+	err = r.CoreComponents.ReconcilerBase.GetClient().Get(ctx, types.NamespacedName{Namespace: target.Namespace, Name: target.Stream}, existingImageStream)
 	if err != nil {
 		return r.CoreComponents.ManageError(&core.QuayIntegrationCoreError{
 			Object:       instance,
 			Message:      "Unable to locate ImageStream",
-			KeyAndValues: []interface{}{"Namespace", buildImageStreamNamespace, "Build", buildImageName},
+			KeyAndValues: []interface{}{"Namespace", target.Namespace, "ImageStream", target.Stream},
 			Reason:       "ProcessingError",
 		})
 
@@ -128,8 +106,8 @@ func (r *BuildIntegrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	isi := &imagev1.ImageStreamImport{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            buildImageName,
-			Namespace:       buildImageStreamNamespace,
+			Name:            target.Stream,
+			Namespace:       target.Namespace,
 			ResourceVersion: existingImageStream.GetResourceVersion(),
 		},
 		Spec: imagev1.ImageStreamImportSpec{
@@ -138,9 +116,9 @@ func (r *BuildIntegrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 				{
 					From: corev1.ObjectReference{
 						Kind: "DockerImage",
-						Name: instance.Spec.Output.To.Name,
+						Name: target.Image,
 					},
-					To: &corev1.LocalObjectReference{Name: buildImageTag},
+					To: &corev1.LocalObjectReference{Name: target.Tag},
 					ImportPolicy: imagev1.TagImportPolicy{
 						Insecure:  quayIntegration.Spec.InsecureRegistry,
 						Scheduled: quayIntegration.Spec.ScheduledImageStreamImport,
@@ -159,7 +137,7 @@ func (r *BuildIntegrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return r.CoreComponents.ManageError(&core.QuayIntegrationCoreError{
 			Object:       instance,
 			Message:      "Error occurred creating ImageStreamImport",
-			KeyAndValues: []interface{}{"Namespace", buildImageStreamNamespace, "ImageStream", buildImageName},
+			KeyAndValues: []interface{}{"Namespace", target.Namespace, "ImageStream", target.Stream},
 			Reason:       "ProcessingError",
 			Error:        err,
 		})
@@ -185,37 +163,7 @@ func (r *BuildIntegrationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *BuildIntegrationReconciler) SetupWithManager(mgr ctrl.Manager) error {
-
-	buildPredicates := []predicate.Predicate{
-		predicate.Funcs{
-
-			UpdateFunc: func(e event.UpdateEvent) bool {
-
-				newBuild, ok := e.ObjectNew.(*buildv1.Build)
-
-				// Check to see if it has the Managed Annotations
-				_, managedAnnotationFound := e.ObjectNew.GetAnnotations()[constants.BuildOperatorManagedAnnotation]
-				_, imageStreamImportedAnnotationFound := e.ObjectNew.GetAnnotations()[constants.BuildDestinationImageStreamTagImportedAnnotation]
-
-				if !ok || !managedAnnotationFound || imageStreamImportedAnnotationFound || newBuild.Status.Phase != buildv1.BuildPhaseComplete {
-					return false
-				}
-
-				return true
-			},
-
-			CreateFunc: func(e event.CreateEvent) bool {
-				return false
-			},
-
-			DeleteFunc: func(e event.DeleteEvent) bool {
-				return false
-			},
-		},
-	}
-
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&buildv1.Build{}).
-		Watches(&source.Kind{Type: &buildv1.Build{}}, &handler.EnqueueRequestForObject{}, builder.WithPredicates(buildPredicates...)).
+		For(&buildv1.Build{}, builder.WithPredicates(buildPredicate())).
 		Complete(r)
 }
