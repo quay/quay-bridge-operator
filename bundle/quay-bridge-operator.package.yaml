@@ -2,5 +2,5 @@
 packageName: quay-bridge-operator
 channels:
 - name: stable-3.16
-  currentCSV: quay-bridge-operator.3.16.7
+  currentCSV: quay-bridge-operator.3.16.9
 defaultChannel: stable-3.16
